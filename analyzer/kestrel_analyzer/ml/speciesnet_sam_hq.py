@@ -120,6 +120,28 @@ def _box_intersection_over_min_area(box_a, box_b) -> float:
     return float(inter / min_area)
 
 
+def _mask_geometry(mask):
+    # SAM masks may extend beyond the detector box. Only the mask's own
+    # nonzero bounds are safe for restricting pairwise intersections.
+    if mask.dtype == np.bool_ and mask.ndim == 2 and mask.size:
+        x, y, w, h = cv2.boundingRect(mask.view(np.uint8))
+        area = np.count_nonzero(mask[y:y + h, x:x + w])
+        return (x, y, x + w, y + h), area, area
+    # Preserve the original containment denominator for numeric masks.
+    return None, np.count_nonzero(mask), float(mask.sum())
+
+
+def _mask_intersection(a, b, bounds_a, bounds_b):
+    if bounds_a is not None and bounds_b is not None:
+        left, top = max(bounds_a[0], bounds_b[0]), max(bounds_a[1], bounds_b[1])
+        right, bottom = min(bounds_a[2], bounds_b[2]), min(bounds_a[3], bounds_b[3])
+        if left >= right or top >= bottom:
+            return 0
+        a = a[top:bottom, left:right]
+        b = b[top:bottom, left:right]
+    return np.count_nonzero(np.logical_and(a, b))
+
+
 def filter_overlapping_detections(
     masks,
     pred_boxes,
@@ -149,15 +171,18 @@ def filter_overlapping_detections(
         reverse=True,
     )
 
+    geometry = [_mask_geometry(m) for m in masks] if n > 1 else []
     for i_idx, i in enumerate(sorted_indices):
         if not keep[i]:
             continue
         for j in sorted_indices[i_idx + 1 :]:
             if not keep[j]:
                 continue
-            intersection = np.logical_and(masks[i], masks[j]).sum()
-            union = np.logical_or(masks[i], masks[j]).sum()
-            min_mask_area = min(float(masks[i].sum()), float(masks[j].sum()))
+            bounds_i, pixels_i, area_i = geometry[i]
+            bounds_j, pixels_j, area_j = geometry[j]
+            intersection = _mask_intersection(masks[i], masks[j], bounds_i, bounds_j)
+            union = pixels_i + pixels_j - intersection
+            min_mask_area = min(area_i, area_j)
             mask_iou = float(intersection / union) if union > 0 else 0.0
             mask_containment = float(intersection / min_mask_area) if min_mask_area > 0.0 else 0.0
             box_iou = _box_iou(pred_boxes[i], pred_boxes[j])
@@ -1242,13 +1267,15 @@ class DetectorSAMHQWrapper:
         y_max = int(center[1] + s_new / 2)
         return x_min, x_max, y_min, y_max
 
-    def get_square_crop(self, mask, img, resize=True):
-        bbox = self.get_square_crop_box(mask)
+    def get_square_crop(self, mask, img, resize=True, *, bbox=None, corrected_crop=None):
+        if bbox is None:
+            bbox = self.get_square_crop_box(mask)
         x_min = bbox["x_min"]
         x_max = bbox["x_max"]
         y_min = bbox["y_min"]
         y_max = bbox["y_max"]
-        crop = img[y_min:y_max, x_min:x_max]
+        # Overlapping subjects can have different exposures. Keep the shared frame read-only.
+        crop = img[y_min:y_max, x_min:x_max] if corrected_crop is None else corrected_crop
         mask_crop = mask[y_min:y_max, x_min:x_max]
         if resize:
             crop = cv2.resize(crop, (1024, 1024))

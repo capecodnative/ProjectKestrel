@@ -56,6 +56,16 @@ def _clf(session, curve=((-10.0, 0.0), (10.0, 1.0))):
     return c
 
 
+def test_prepare_does_not_run_inference():
+    rgb, mask = np.ones((64, 64, 3), np.uint8), np.ones((64, 64), np.uint8)
+    clf = _clf(_Session(exc=RuntimeError("device removed")))
+    prepared = clf.prepare(rgb, mask)
+    np.testing.assert_array_equal(prepared, quality.preprocess(rgb, mask, 64))
+    with pytest.raises(RuntimeError, match="device removed"):
+        clf.classify_prepared(prepared)
+    assert clf.classify_prepared(clf.prepare(None, None)) == -1.0
+
+
 def test_session_error_propagates_so_the_caller_can_fall_back():
     rgb, mask = np.zeros((64, 64, 3), np.uint8), np.ones((64, 64), np.uint8)
     with pytest.raises(RuntimeError):

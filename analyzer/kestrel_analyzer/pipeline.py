@@ -1333,6 +1333,8 @@ class AnalysisPipeline:
                 image_path = decoded["image_path"]
                 raw_meter_scale = decoded["raw_meter_scale"]
                 frame_failed = False
+                workers = None
+                prediction = None
                 try:
                     stage_ctx["stage"] = "read_image"
                     stage_ctx["file"] = raw_file
@@ -1385,6 +1387,20 @@ class AnalysisPipeline:
                     ct = decoded["capture_time"]
                     entry["capture_time"] = ct.isoformat() if ct is not None else ""
 
+                    def detect():
+                        started = time.perf_counter()
+                        result = self.sn_sam.get_prediction(
+                            img, image_path, wildlife_enabled=wildlife_enabled,
+                            threshold=detection_threshold, mask_threshold=mask_threshold,
+                        )
+                        self._timing_add("detector_sam", started)
+                        return result
+
+                    # Only the detector owns the model sessions until its future is joined.
+                    # Scene grouping, callbacks and writes remain on the analysis thread.
+                    if sys.platform == "win32" and self.use_gpu and self.sn_sam.coord.effective_use_gpu:
+                        workers = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+                        prediction = workers.submit(detect)
                     stage_ctx["stage"] = "compute_similarity"
 
                     preserved_row = errored_rows_by_filename.get(raw_file)
@@ -1521,50 +1537,23 @@ class AnalysisPipeline:
                                     "similar": similarity["similar"],
                                 }
                             )
-                    # Hold the previous image by reference, not by copy. The next
-                    # iteration rebinds ``img`` to a fresh decoded array, so the
-                    # old array stays alive for AKAZE via this reference. The
-                    # per-detection patch-and-restore in ``process_subject_items``
-                    # keeps ``img`` pristine across the rest of this iteration.
-                    # Skipping a 45 MP uint8 copy (~135 MB memcpy) here closes
-                    # a significant slice of the gap between "bird crop shown"
-                    # and "next image thumbnail shown".
+                    # Crops never mutate the frame, so AKAZE can reuse it by reference.
                     previous_image = img
                     previous_image_path = image_path
                     previous_orientation = current_orientation
 
                     stage_ctx["stage"] = "export_image"
                     export_path = os.path.join(export_dir, f"{os.path.splitext(raw_file)[0]}_export.jpg")
-                    # Thumbnail must be free of baked-in exposure correction so the
-                    # browser's live correction (driven by entry.exposure_correction)
-                    # does not double-apply the meter_scale component. For RAW,
-                    # render directly from noauto_linear (no meter scale). For
-                    # non-RAW, img already has no correction applied.
-                    #
-                    # Downsize FIRST in linear float space, THEN apply the sRGB
-                    # curve. This was the biggest single cost in the gap between
-                    # "bird thumbnails shown for image N" and "thumbnail shown
-                    # for image N+1" — the old code ran the full gamma LUT on
-                    # the entire 45 MP linear frame before shrinking to ~1 MP,
-                    # which is ~40x more work than necessary. Downsizing in
-                    # linear space with INTER_AREA is also more physically
-                    # correct for photographs (standard practice in any serious
-                    # image pipeline — avoids edge/highlight artifacts that
-                    # come from box-filtering gamma-compressed values).
+                    # The browser applies exposure later. Downsample unmetered RAW in
+                    # linear space before the gamma curve to avoid a full-frame LUT pass.
+                    source = img if noauto_linear is None else noauto_linear
+                    src_h, src_w = source.shape[:2]
+                    _tgt_w = min(thumbnail_max_width, int(src_w))
+                    _tgt_h = max(1, int(_tgt_w * src_h / src_w))
+                    img_small = cv2.resize(source, (_tgt_w, _tgt_h), interpolation=cv2.INTER_AREA)
+                    del source
                     if noauto_linear is not None:
-                        src_h, src_w = noauto_linear.shape[:2]
-                        _tgt_w = min(thumbnail_max_width, int(src_w))
-                        _tgt_h = max(1, int(_tgt_w * src_h / src_w))
-                        linear_small = cv2.resize(
-                            noauto_linear, (_tgt_w, _tgt_h),
-                            interpolation=cv2.INTER_AREA,
-                        )
-                        img_small = linear_to_srgb_u8(linear_small)
-                    else:
-                        src_h, src_w = img.shape[:2]
-                        _tgt_w = min(thumbnail_max_width, int(src_w))
-                        _tgt_h = max(1, int(_tgt_w * src_h / src_w))
-                        img_small = cv2.resize(img, (_tgt_w, _tgt_h), interpolation=cv2.INTER_AREA)
+                        img_small = linear_to_srgb_u8(img_small)
                     _write_jpeg(
                         export_path,
                         cv2.cvtColor(img_small, cv2.COLOR_RGB2BGR),
@@ -1575,6 +1564,11 @@ class AnalysisPipeline:
                     entry.update({"export_path": export_path_rel})
                     if thumbnail_cb:
                         thumbnail_cb({"filename": raw_file, "thumbnail": img_small, "export_path": export_path_rel})
+
+                    if prediction is not None:
+                        stage_ctx["stage"] = "detection_segmentation"
+                        masks, pred_boxes, pred_class, pred_score = prediction.result()
+                        prediction = None
 
                     # Smart search: one SigLIP embedding of the downscaled whole
                     # frame (the export JPEG's pixels), for context queries.
@@ -1596,20 +1590,9 @@ class AnalysisPipeline:
                                 )
                         self._timing_add("siglip_frame", _t)
 
-                    stage_ctx["stage"] = "detection_segmentation"
-                    # MegaDetector + SAM-HQ. Every returned box is an "animal"
-                    # proposal at/above the detection threshold; the BioCLIP
-                    # gate + routing below decide what it is (pipeline 3.0.0).
-                    # mask_threshold is accepted for API compatibility; SAM-HQ ignores it (see settings tooltip).
-                    _t_stage = time.perf_counter()
-                    masks, pred_boxes, pred_class, pred_score = self.sn_sam.get_prediction(
-                        img,
-                        image_path,
-                        wildlife_enabled=wildlife_enabled,
-                        threshold=detection_threshold,
-                        mask_threshold=mask_threshold,
-                    )
-                    self._timing_add("detector_sam", _t_stage)
+                    if workers is None:
+                        stage_ctx["stage"] = "detection_segmentation"
+                        masks, pred_boxes, pred_class, pred_score = detect()
 
                     def extract_crop(i):
                         crop_bbox = self.sn_sam.get_square_crop_box(masks[i])
@@ -1624,18 +1607,9 @@ class AnalysisPipeline:
                                 crop_bbox["y_max"], crop_bbox["x_max"],
                             )
                             corrected_crop = self._apply_crop_numpy(noauto_linear, bbox_tuple, total_scale)
-                            # Patch the exposure-corrected crop in place on ``img``,
-                            # take the square crop, then restore the original pixels
-                            # before the next detection runs (two crop-sized copies
-                            # instead of a full-frame ``img.copy()`` per detection).
-                            y0, y1 = crop_bbox["y_min"], crop_bbox["y_max"]
-                            x0, x1 = crop_bbox["x_min"], crop_bbox["x_max"]
-                            original_patch = img[y0:y1, x0:x1].copy()
-                            img[y0:y1, x0:x1] = corrected_crop
-                            try:
-                                quality_crop, quality_mask = self.sn_sam.get_square_crop(masks[i], img, resize=True)
-                            finally:
-                                img[y0:y1, x0:x1] = original_patch
+                            quality_crop, quality_mask = self.sn_sam.get_square_crop(
+                                masks[i], img, bbox=crop_bbox, corrected_crop=corrected_crop,
+                            )
                             total_stops = ec_compose_total_stops(stops, raw_meter_scale)
                             meter_scale = float(raw_meter_scale)
                             pipeline_mode = "numpy_linear_v2"
@@ -1645,7 +1619,7 @@ class AnalysisPipeline:
                             total_stops = 0.0
                             meter_scale = 1.0
                             pipeline_mode = "legacy_auto_bright_v1"
-                            quality_crop, quality_mask = self.sn_sam.get_square_crop(masks[i], img, resize=True)
+                            quality_crop, quality_mask = self.sn_sam.get_square_crop(masks[i], img, bbox=crop_bbox)
                         return {
                             "index": i,
                             "confidence": float(pred_score[i]),
@@ -1665,7 +1639,9 @@ class AnalysisPipeline:
                         Applies the per-class ``max_bird_crops`` cap in detector-
                         confidence order. Birds first, then wildlife (as before)."""
                         stage_ctx["stage"] = "process_subjects"
-                        items = [extract_crop(i) for i in indices]
+                        # Consume in confidence order while the next crops are prepared.
+                        items = (workers.map(extract_crop, indices) if workers and len(indices) > 1
+                                 else map(extract_crop, indices))
                         birds, wild = [], []
                         for it in items:
                             stage_ctx["stage"] = "bioclip_embed"
@@ -1837,6 +1813,11 @@ class AnalysisPipeline:
                                 float(item.get("total_stops", item["stops"])),
                                 4,
                             )
+                            prepared = None
+                            if workers and self.siglip_img is not None:
+                                prepared = workers.submit(
+                                    self.quality_clf.prepare, item["quality_crop"], item["quality_mask"],
+                                )
                             if self.siglip_img is not None:
                                 stage_ctx["stage"] = "siglip_crop"
                                 _t = time.perf_counter()
@@ -1857,7 +1838,11 @@ class AnalysisPipeline:
                                 self._timing_add("siglip_crop", _t)
                             stage_ctx["stage"] = "quality_score"
                             _t = time.perf_counter()
-                            q_v5 = float(self.quality_clf.classify(item["quality_crop"], item["quality_mask"]))
+                            if prepared is None:
+                                q_v5 = float(self.quality_clf.classify(item["quality_crop"], item["quality_mask"]))
+                            else:
+                                q_v5 = float(self.quality_clf.classify_prepared(prepared.result()))
+                                prepared = None
                             self._timing_add("quality", _t)
                             item[quality.COLUMN] = round(q_v5, 6) if q_v5 >= 0 else -1.0
                             quality_score = quality_adjust.apply_to_item(item, item[quality.COLUMN], adjust_levels)
@@ -2207,6 +2192,11 @@ class AnalysisPipeline:
                             )
                         return
                     time.sleep(2)
+                finally:
+                    # Drain before rebinding the frame captured by detect/extract_crop, even on error.
+                    if workers is not None:
+                        workers.shutdown(wait=True, cancel_futures=True)
+                        prediction = None
 
                 if not frame_failed:
                     errors.record_success()

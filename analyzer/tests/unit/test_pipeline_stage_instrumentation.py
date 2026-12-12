@@ -56,6 +56,44 @@ _SUPPRESS_UTCNOW_RECURSION = pytest.mark.filterwarnings(
 )
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows GPU scheduling")
+@_SUPPRESS_UTCNOW_RECURSION
+def test_detection_overlaps_thumbnail_and_joins_before_next_frame(tmp_path):
+    import threading
+    from types import SimpleNamespace
+
+    import numpy as np
+    from PIL import Image
+
+    for i in range(2):
+        Image.fromarray(np.full((96, 96, 3), 50 + i, dtype=np.uint8)).save(tmp_path / f"{i}.jpg")
+    started = [threading.Event(), threading.Event()]
+    ready = [threading.Event(), threading.Event()]
+    events = []
+
+    def detect(img, path, **kwargs):
+        i = int(Path(path).stem)
+        started[i].set()
+        if ready[i].wait(timeout=3):
+            events.append(("detected", i))
+        return [], [], [], []
+
+    def preview(data):
+        i = int(Path(data["filename"]).stem)
+        if started[i].wait(timeout=3):
+            events.append(("preview", i))
+        ready[i].set()
+
+    pipe = AnalysisPipeline(use_gpu=True)
+    pipe.load_models = lambda **kwargs: None
+    pipe.sn_sam = SimpleNamespace(coord=SimpleNamespace(effective_use_gpu=True), get_prediction=detect)
+    pipe.process_folder(str(tmp_path), callbacks={
+        "on_thumbnail": preview,
+        "on_image": lambda row: events.append(("saved", int(Path(row["filename"]).stem))),
+    })
+    assert events == [(stage, i) for i in range(2) for stage in ("preview", "detected", "saved")]
+
+
 def _read_log(folder: Path) -> list:
     """Return every event written to the analysis log under ``folder``.
 

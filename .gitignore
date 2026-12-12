@@ -1,5 +1,7 @@
 __pycache__
 test_imgs/.kestrel/
+/test_imgs_single/
+/test_imgs_multi/
 # Every local virtualenv, however it is named. The specific entries below
 # predate this and are now redundant, but harmless -- they are kept so a grep
 # for a particular venv name still finds something. .venv312/ (the documented
