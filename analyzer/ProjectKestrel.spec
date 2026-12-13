@@ -31,6 +31,21 @@ else:
 binaries = []
 hiddenimports = ['pywebview','PIL','exifread','settings_utils','editor_launch','queue_manager','api_bridge', 'settings_bridge', 'ui_language', 'bird_catalog_bridge', 'favorites_bridge', 'analysis_options', 'advanced_diagnostics', 'diagnostics_bridge', 'editor_bridge', 'video_bridge', 'video_library', 'media_server', 'cull_session', 'photo_stats', 'stats_bridge', 'stats_sync', 'rewind', 'local_server','build_attestation','mac_sandbox','dist_channel']
 binaries += collect_dynamic_libs('onnxruntime')
+runtime_hooks = ['runtime_hook.py']
+# Private comparison build only. Keep the standard DirectML distribution unchanged.
+if os.environ.get('KESTREL_BUILD_CUDA') == '1':
+    from pathlib import Path
+    import onnxruntime as ort
+    if 'CUDAExecutionProvider' not in ort.get_available_providers():
+        raise RuntimeError('CUDA build requires the separate onnxruntime-gpu environment')
+    packages = Path(ort.__file__).resolve().parents[1]
+    engines = list(packages.glob('nvidia/*/bin/*.dll'))
+    if not any(p.name == 'cudnn64_9.dll' for p in engines):
+        raise RuntimeError('Missing CUDA runtime wheels')
+    datas += [(str(p), 'cuda') for p in engines]
+    datas += [(str(p), 'cuda/licenses/' + info.name) for info in packages.glob('nvidia_*.dist-info')
+              for p in info.rglob('LICENSE*') if p.is_file()]
+    runtime_hooks.append('../tools/cuda_hook.py')
 tmp_ret = collect_all('msvc-runtime')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 # pyexiv2 bundles the exiv2 C++ library as a native extension inside the wheel
@@ -58,7 +73,7 @@ a = Analysis(
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=['runtime_hook.py'],
+    runtime_hooks=runtime_hooks,
     # mac_sandbox lazily imports Foundation/AppKit (macOS only). Excluding them
     # on Windows silences the benign "missing module" PyInstaller warnings; the
     # code path is never reached off-mac.

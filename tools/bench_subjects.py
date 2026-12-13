@@ -9,6 +9,7 @@ import argparse
 import csv
 import hashlib
 import json
+import os
 import random
 import shutil
 import subprocess
@@ -25,6 +26,34 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "analyzer"))
 from kestrel_analyzer.pipeline import AnalysisPipeline
 from kestrel_analyzer.ml import speciesnet_sam_hq as sam
+from kestrel_analyzer import ml
+from kestrel_analyzer.ml import providers
+
+
+def configure_cuda():
+    """Select CUDA in this benchmark process only, before loading any sessions."""
+    import onnxruntime as ort
+
+    ep = "CUDAExecutionProvider"
+    if ep not in ort.get_available_providers():
+        raise SystemExit(f"CUDA provider unavailable in {ort.__file__}. Use the isolated GPU wheel directory.")
+    # cuDNN loads additional engines by filename on the first convolution.
+    bins = sorted((Path(ort.__file__).resolve().parents[1] / "nvidia").glob("*/bin"))
+    os.environ["PATH"] = os.pathsep.join([*(str(d) for d in bins), os.environ["PATH"]])
+    ort.preload_dlls(directory="")
+    ml.GPU_EP = ep
+    providers.GPU_GRAPH_EPS = providers.GPU_GRAPH_EPS | {ep}
+    os.environ["KESTREL_TOWER_DEVICE"] = "gpu"
+
+
+def placement(pipeline, cuda):
+    sessions = {s.kind: s.get_providers() for s in pipeline.sn_sam.coord._sessions}
+    if cuda:
+        for kind in ("detector", "sam_enc", "sam_dec", "quality_v5", "bird_species", "siglip_image"):
+            required = "CPUExecutionProvider" if kind == "siglip_image" else "CUDAExecutionProvider"
+            if sessions.get(kind, [])[:1] != [required]:
+                raise RuntimeError(f"Invalid CUDA benchmark placement for {kind}: {sessions}")
+    return sessions
 
 
 def prepare(folders, repeat, dst, seed):
@@ -119,6 +148,8 @@ class Profile(AnalysisPipeline):
                             _apply_crop_numpy=0., get_square_crop_box=0., get_square_crop=0.,
                             exposure=decoded.get("exposure_pipeline"))
             yield decoded
+            if ml.GPU_EP == "CUDAExecutionProvider":
+                placement(self, True)
             coord = self.sn_sam.coord
             self.row.update(elapsed=time.perf_counter()-start, gpu=coord.effective_use_gpu and not coord.gpu_lost,
                             candidates=self.stage_counts.get("bioclip", 0))
@@ -162,9 +193,12 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--prefetch", type=int, default=3)
     ap.add_argument("--preview", action="store_true")
+    ap.add_argument("--cuda", action="store_true", help="Require native CUDA sessions except CPU-pinned SigLIP")
     args = ap.parse_args()
     if min(args.repeat, args.prefetch) < 1:
         ap.error("repeat and prefetch must be positive")
+    if args.cuda:
+        configure_cuda()
     base = ROOT / "analyzer" / "build"
     base.mkdir(exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix="subjects_", dir=base))
@@ -175,6 +209,7 @@ def main():
         p.rows = []
         p.load_models(max_bird_crops=5)
         p.instrument()
+        print(placement(p, args.cuda), flush=True)
         overlap = "filter_overlapping_detections"
         with (monitor(out / "gpu.csv"), patch.object(sam, overlap, p.wrap(sam, overlap)),
               (out / "frames.csv").open("w", newline="") as p.stream):
@@ -184,11 +219,15 @@ def main():
                              species_regions=["NA"], stop_on_gpu_loss=True)
             elapsed = time.perf_counter() - start
         artifacts = Path(work) / ".kestrel"
+        with (artifacts / "kestrel_database.csv").open(encoding="utf-8-sig", newline="") as source:
+            scores = {r["filename"]: {"primary": r["primary_crop_index"], "crops": json.loads(r["crops_json"])}
+                      for r in csv.DictReader(source)}
+        (out / "scores.json").write_text(json.dumps(scores), encoding="utf-8")
         hashes = {file.relative_to(artifacts).as_posix(): hashlib.sha256(file.read_bytes()).hexdigest()
                   for file in artifacts.rglob("*") if file.is_file() and file.suffix in (".csv", ".jpg", ".npy")}
         (out / "hashes.json").write_text(json.dumps(hashes, indent=2), encoding="utf-8")
         summary = dict(images=len(p.rows), expected=len(p.manifest), seconds=elapsed,
-                       libraw=rawpy.libraw_version,
+                       libraw=rawpy.libraw_version, providers=placement(p, args.cuda),
                        errors=sum(r["error"] for r in p.rows), prefetch=args.prefetch,
                        preview=args.preview, seed=args.seed, repeat=args.repeat,
                        groups=[f.name for f in args.folders], after_warmup=group_stats(p.rows))
