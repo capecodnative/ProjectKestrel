@@ -1,7 +1,7 @@
 # Run the same CR3 benchmark in a separate process with a private ONNX Runtime.
 [CmdletBinding()]
 param([switch]$Offline, [switch]$PrepareOnly, [ValidateRange(1,100)][int]$Repeat = 1,
-      [ValidateRange(1,5)][int]$Prefetch = 3, [switch]$DisableTF32)
+      [ValidateRange(1,5)][int]$Prefetch = 3, [switch]$DisableTF32, [switch]$SamIO)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $root 'analyzer\build'
@@ -12,6 +12,7 @@ $runtime = Join-Path $build 'cuda-1.25.1'
 $oldPath = $env:PYTHONPATH
 $oldData = $env:LOCALAPPDATA
 $oldPrecision = $env:NVIDIA_TF32_OVERRIDE
+$oldSamIO = $env:KESTREL_CUDA_SAM_IO
 if (!(Test-Path -LiteralPath $python) -or !(Test-Path -LiteralPath $decoder)) {
     throw 'The FP5 build environment and corrected RAW decoder are required.'
 }
@@ -36,6 +37,7 @@ if ($PrepareOnly) { return }
 try {
     $env:PYTHONPATH = "$runtime;$decoder"
     if ($DisableTF32) { $env:NVIDIA_TF32_OVERRIDE = '0' }
+    if ($SamIO) { $env:KESTREL_CUDA_SAM_IO = '1' }
     $env:LOCALAPPDATA = (New-Item -ItemType Directory -Force -Path "$build\perf3-settings").FullName
     & $python -u "$PSScriptRoot\bench_subjects.py" "$root\test_imgs_single" "$root\test_imgs_multi" --cuda --repeat $Repeat --prefetch $Prefetch
     if ($LASTEXITCODE) { throw 'CUDA benchmark failed. Do not use partial timings.' }
@@ -43,4 +45,5 @@ try {
     $env:PYTHONPATH = $oldPath
     $env:LOCALAPPDATA = $oldData
     $env:NVIDIA_TF32_OVERRIDE = $oldPrecision
+    $env:KESTREL_CUDA_SAM_IO = $oldSamIO
 }

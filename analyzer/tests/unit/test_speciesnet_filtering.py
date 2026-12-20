@@ -21,6 +21,19 @@ from kestrel_analyzer.ml.speciesnet_sam_hq import (
 pytestmark = pytest.mark.unit
 
 
+def test_stack_masks_after_filter_preserves_order_and_values():
+    masks = [np.zeros((32, 32), dtype=bool) for _ in range(3)]
+    masks[0][4:11, 4:11] = True
+    masks[1][:] = masks[0]
+    masks[2][20:29, 20:29] = True
+    boxes = [((4, 4), (11, 11)), ((4, 4), (11, 11)), ((20, 20), (29, 29))]
+    kept, _, _, scores = filter_overlapping_detections(
+        masks, boxes, ["bird"] * 3, [0.8, 0.9, 0.7], stack_masks=True,
+    )
+    assert scores == [0.9, 0.7]
+    np.testing.assert_array_equal(kept, np.stack([masks[1], masks[2]]))
+
+
 def test_overlapping_crops_keep_exposures_separate():
     from concurrent.futures import ThreadPoolExecutor
 

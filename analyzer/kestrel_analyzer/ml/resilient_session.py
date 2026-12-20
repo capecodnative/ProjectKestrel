@@ -177,6 +177,25 @@ class ResilientOnnxSession:
 
     # ---- pass-through API mirroring ort.InferenceSession ----
 
+    def run_bound(self, cpu_inputs, device_inputs, *, output_device, output_names=None):
+        """Run with explicit buffer placement. The caller owns retries for device buffers."""
+        session = self._session
+        binding = session.io_binding()
+        for name, array in cpu_inputs.items():
+            binding.bind_cpu_input(name, array)
+        for name, value in device_inputs.items():
+            binding.bind_ortvalue_input(name, value)
+        names = output_names if output_names is not None else [o.name for o in session.get_outputs()]
+        for name in names:
+            binding.bind_output(name, output_device)
+        binding.synchronize_inputs()
+        session.run_with_iobinding(binding)
+        binding.synchronize_outputs()
+        outputs = binding.get_outputs()
+        if output_device == "cpu":
+            return [value.numpy() for value in outputs]
+        return outputs
+
     def run(self, output_names, input_feed, run_options=None):
         try:
             return self._session.run(output_names, input_feed, run_options)

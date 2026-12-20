@@ -65,3 +65,31 @@ def test_decode_boxes_single_box_always_per_box_regardless_of_flag():
     pred.decode_boxes(None, None, [(0, 0, 10, 10)], (256, 256), (400, 400))
 
     assert pred.per_box_calls == 1
+
+
+def test_cuda_binding_retries_the_whole_frame_once(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("KESTREL_CUDA_SAM_IO", "1")
+    pred = OnnxSamPredictor.__new__(OnnxSamPredictor)
+    pred._enc_session = pred._dec_session = SimpleNamespace(
+        get_providers=lambda: ["CUDAExecutionProvider"],
+    )
+    encoded = []
+    decoded = []
+
+    def encode(image):
+        encoded.append(pred._cuda_binding)
+        return object(), object(), (10, 10), (20, 20)
+
+    def decode(*args):
+        decoded.append(args[0])
+        if pred._cuda_binding:
+            raise RuntimeError("CUDA binding failed")
+        return "mask"
+
+    pred.encode, pred.decode_boxes = encode, decode
+    assert pred.segment(None, [(0, 0, 10, 10)]) == "mask"
+    assert pred.segment(None, [(0, 0, 10, 10)]) == "mask"
+    assert encoded == [True, False, False]
+    assert len(set(decoded)) == 3

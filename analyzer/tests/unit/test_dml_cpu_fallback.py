@@ -282,6 +282,10 @@ class _Pred:
     def decode_boxes(self, *a):
         return self._decode(*a)
 
+    def segment(self, img, boxes):
+        emb, interm, resized, original = self.encode(img)
+        return self.decode_boxes(emb, interm, boxes, resized, original)
+
 
 def test_decoder_failure_does_not_produce_an_empty_frame():
     def boom(*_a):
@@ -297,6 +301,7 @@ def test_frame_keeps_its_detections_when_the_decoder_device_is_lost_mid_frame(wo
     answered by the CPU decoder and both detections survive."""
     dec_session = _session(world, "sam_dec")
     predictor = _predictor(dec_session)
+    predictor._enc_session = SimpleNamespace(get_providers=lambda: ["CPUExecutionProvider"])
     world.dev.lost = True
     w = _wrapper_with(predictor)
     predictor.encode = lambda img: (np.zeros((1, 4, 4, 4), np.float32), np.zeros((1, 1), np.float32), (32, 48), (H, W))

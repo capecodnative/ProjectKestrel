@@ -1029,6 +1029,7 @@ def _run_api_probe(args) -> int:
     code (0 success, 1 failure/timeout, 2 usage error).
     """
     import json
+    import tempfile
     import threading
     from datetime import datetime, timezone
 
@@ -1042,6 +1043,7 @@ def _run_api_probe(args) -> int:
     if not args.probe_output:
         sys.stderr.write('--api-probe requires --probe-output PATH\n')
         return 2
+    args.probe_output = os.path.abspath(args.probe_output)
 
     if not WEBVIEW_IMPORT_SUCCESS:
         _write_result(args.probe_output, {
@@ -1132,6 +1134,8 @@ def _run_api_probe(args) -> int:
             final_payload = {
                 'ok': False,
                 'error': f'bridge did not report ready within {timeout:.1f}s',
+                'window_shown': win.events.shown.is_set(),
+                'page_loaded': win.events.loaded.is_set(),
                 'probe_target': target,
                 'timestamp': datetime.now(timezone.utc).isoformat(),
             }
@@ -1145,7 +1149,12 @@ def _run_api_probe(args) -> int:
                 pass
 
     try:
-        webview.start(func=_waiter, debug=False)
+        if sys.platform == 'win32':
+            # Give the probe its own writable profile for the lifetime of the controller.
+            with tempfile.TemporaryDirectory(prefix='kestrel-webview-', ignore_cleanup_errors=True) as profile:
+                webview.start(func=_waiter, debug=False, gui='edgechromium', storage_path=profile)
+        else:
+            webview.start(func=_waiter, debug=False)
     except Exception as exc:
         _write_result(args.probe_output, {
             'ok': False,

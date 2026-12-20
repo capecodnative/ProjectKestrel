@@ -150,6 +150,8 @@ def filter_overlapping_detections(
     heavy_overlap_iou: float = _HEAVY_OVERLAP_IOU,
     heavy_overlap_containment: float = _HEAVY_OVERLAP_CONTAINMENT,
     overlap_rank_scores: Optional[list[float]] = None,
+    *,
+    stack_masks: bool = False,
 ):
     """Remove lower-confidence detections when boxes/masks heavily overlap.
 
@@ -196,9 +198,19 @@ def filter_overlapping_detections(
     indices = [i for i in range(n) if keep[i]]
     if not indices:
         return masks, pred_boxes, pred_class, pred_score
+    if stack_masks:
+        # Stack after suppression so dropped masks never need a full-frame copy.
+        if len(indices) == 1:
+            kept_masks = masks[indices[0]][None]
+        else:
+            kept_masks = np.stack([masks[i] for i in indices])
+    elif len(indices) == n:
+        return masks, pred_boxes, pred_class, pred_score
+    else:
+        kept_masks = masks[indices]
 
     return (
-        masks[indices],
+        kept_masks,
         [pred_boxes[i] for i in indices],
         [pred_class[i] for i in indices],
         [pred_score[i] for i in indices],
@@ -662,6 +674,8 @@ class OnnxSamPredictor:
     """
 
     _IMG_SIZE = 1024
+    _cuda_binding = False
+    _cuda_binding_failed = False
 
     def __init__(self, enc_path: Path, dec_path: Path, coord: ProviderCoordinator) -> None:
         self._enc_session = ResilientOnnxSession("sam_enc", enc_path, coord)
@@ -715,6 +729,37 @@ class OnnxSamPredictor:
     def _decoder_input_rank(self, name: str) -> int:
         shape = self._decoder_input_shapes.get(name)
         return len(shape) if shape is not None else 0
+
+    def segment(self, image, boxes):
+        """Keep embeddings on the device when both endpoints use CUDA."""
+        self._cuda_binding = (
+            not self._cuda_binding_failed
+            and os.environ.get("KESTREL_CUDA_SAM_IO") == "1"
+            and all(session.get_providers()[:1] == ["CUDAExecutionProvider"]
+                    for session in (self._enc_session, self._dec_session))
+        )
+        if self._cuda_binding:
+            try:
+                return self.decode_boxes(*self._segmentation_args(image, boxes))
+            except Exception as error:
+                # This boundary retries the entire segmentation with host buffers.
+                # Ordinary inference errors still pass through provider recovery.
+                self._cuda_binding_failed = True
+                warn(f"[SAM-HQ] CUDA I/O binding failed, retrying with host buffers: {error}")
+            finally:
+                self._cuda_binding = False
+        return self.decode_boxes(*self._segmentation_args(image, boxes))
+
+    def _segmentation_args(self, image, boxes):
+        embeddings, intermediate, resized, original = self.encode(image)
+        return embeddings, intermediate, boxes, resized, original
+
+    def _decode_outputs(self, feed):
+        if not self._cuda_binding:
+            return self._dec_session.run(None, feed)[:2]
+        values = {name: feed.pop(name) for name in ("image_embeddings", "interm_embeddings")}
+        outputs = [o.name for o in self._dec_session.get_outputs()[:2]]
+        return self._dec_session.run_bound(feed, values, output_names=outputs, output_device="cpu")
 
     def _build_decoder_inputs(
         self,
@@ -817,7 +862,11 @@ class OnnxSamPredictor:
             img = np.pad(img, ((0, pad_h), (0, pad_w), (0, 0)))  # HxWx3
             img = img.transpose(2, 0, 1)[np.newaxis]             # [1, 3, 1024, 1024]
 
-        image_embeddings, interm_embeddings = self._enc_session.run(None, {"input_image": img})
+        if self._cuda_binding:
+            feed = {"input_image": np.ascontiguousarray(img)}
+            image_embeddings, interm_embeddings = self._enc_session.run_bound(feed, {}, output_device="cuda")
+        else:
+            image_embeddings, interm_embeddings = self._enc_session.run(None, {"input_image": img})
         return image_embeddings, interm_embeddings, (resized_h, resized_w), (orig_h, orig_w)
 
     def decode_box(
@@ -860,7 +909,7 @@ class OnnxSamPredictor:
             resized_hw=resized_hw,
             original_hw=original_hw,
         )
-        masks_out, iou_out, _ = self._dec_session.run(None, feed)
+        masks_out, iou_out = self._decode_outputs(feed)
         mask = masks_out[0, 0] > 0.0
         iou  = float(iou_out[0, 0])
         return mask, iou
@@ -918,7 +967,7 @@ class OnnxSamPredictor:
             resized_hw=resized_hw,
             original_hw=original_hw,
         )
-        masks_out, iou_out, _ = self._dec_session.run(None, feed)
+        masks_out, iou_out = self._decode_outputs(feed)
 
         results: list[tuple[np.ndarray, float]] = []
         for i in range(batch):
@@ -1157,8 +1206,6 @@ class DetectorSAMHQWrapper:
         if not animal_dets or self.predictor is None:
             return [], [], [], []
 
-        image_embeddings, interm_embeddings, resized_hw, original_hw = self.predictor.encode(image_data)
-
         candidates: list[dict[str, Any]] = []
         for det in animal_dets:
             x1, y1, x2, y2 = _md_bbox_to_pixel_box(det.get("bbox", [0.0, 0.0, 0.0, 0.0]), w, h)
@@ -1173,31 +1220,25 @@ class DetectorSAMHQWrapper:
         # (ResilientOnnxSession.run), and anything else reaches the pipeline's per-image error
         # handling (an Error row, re-analysed later). Dropping a box here would save the frame as
         # "Unknown" with no detections and no error.
-        sam_results = self.predictor.decode_boxes(
-            image_embeddings,
-            interm_embeddings,
-            [c["prompt_box"] for c in candidates],
-            resized_hw,
-            original_hw,
-        )
+        sam_results = self.predictor.segment(image_data, [c["prompt_box"] for c in candidates])
 
         rows = [
             (sam_out[0], c) for c, sam_out in zip(candidates, sam_results) if sam_out[0] is not None
         ]
         if not rows:
             return [], [], [], []
-        masks_arr = np.stack([m for m, _ in rows], axis=0)
         pred_boxes = [c["pred_boxes"] for _, c in rows]
         pred_class = ["animal"] * len(rows)
         pred_score = [c["detector_confidence"] for _, c in rows]
         pre_overlap_count = len(rows)
         result = filter_overlapping_detections(
-            masks_arr,
+            [m for m, _ in rows],
             pred_boxes,
             pred_class,
             pred_score,
             heavy_overlap_iou=_HEAVY_OVERLAP_IOU,
             heavy_overlap_containment=_HEAVY_OVERLAP_CONTAINMENT,
+            stack_masks=True,
         )
         post_overlap_count = len(result[2]) if result[2] is not None else 0
         if post_overlap_count < pre_overlap_count:
