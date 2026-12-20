@@ -22,7 +22,9 @@ Two jobs:
    nodes on CPU next to a GPU EP" is the signature of a split graph that
    ping-pongs between devices. Each record is logged once
    (``[providers] ...``) and ``placement_summary()`` returns them all for the
-   analysis log (``models_loaded`` event). Disable with
+   analysis log (``models_loaded`` event). Apple Silicon skips the duplicate
+   Core ML build by default, retaining requested and actual providers. Set
+   ``KESTREL_ORT_PLACEMENT_DIAG=1`` for node counts. Disable all records with
    ``KESTREL_ORT_PLACEMENT_DIAG=0``.
 
 2. **Transformer-tower device policy.** BioCLIP 2 and SigLIP 2 image towers
@@ -54,7 +56,9 @@ Two jobs:
 
 from __future__ import annotations
 
+import hashlib
 import os
+import platform
 import re
 import sys
 import tempfile
@@ -174,7 +178,37 @@ def _session_options(ort, config: Optional[Dict[str, str]]):
     return so
 
 
+def _apple_coreml(providers) -> bool:
+    return (sys.platform == "darwin" and platform.machine() == "arm64"
+            and any(_ep_name(p) == "CoreMLExecutionProvider" for p in providers))
+
+
+def _cache_providers(ort, model_path, providers, kind):
+    """Opt-in cache for shipped detector/quality models, including mdv5a external weights."""
+    root = os.environ.get("KESTREL_COREML_CACHE_DIR")
+    if not root or kind not in ("detector", "quality_v5") or not _apple_coreml(providers):
+        return providers
+    try:
+        model = Path(model_path)
+        # ORT's default path-based cache key can survive a model replacement.
+        digest = hashlib.sha256(repr((ort.__version__, platform.mac_ver()[0], providers)).encode())
+        for path in (model, Path(str(model) + ".data")):
+            if path != model and not path.exists():
+                continue
+            with path.open("rb") as stream:
+                digest.update(hashlib.file_digest(stream, "sha256").digest())
+        folder = Path(root).expanduser().resolve() / digest.hexdigest()
+        folder.mkdir(parents=True, exist_ok=True)
+    except (OSError, RuntimeError, ValueError):
+        return providers
+    return [(_ep_name(p), {**(p[1] if isinstance(p, (tuple, list)) else {}),
+                           "ModelCacheDirectory": str(folder)})
+            if _ep_name(p) == "CoreMLExecutionProvider" else p for p in providers]
+
+
 def _needs_probe(providers: List[str]) -> bool:
+    if _apple_coreml(providers) and "KESTREL_ORT_PLACEMENT_DIAG" not in os.environ:
+        return False
     return any(_ep_name(p) != "CPUExecutionProvider" for p in providers)
 
 
@@ -288,6 +322,23 @@ def build_session(model_path: str, providers: List[str], kind: str = "",
             actual = []
         _record_session(kind, model_path, [f"{vendor.ep_name} (enhanced GPU)"], actual, None, config)
         return sess
+    if (kind == "quality_v5" and os.environ.get("KESTREL_COREML_CPU_QUALITY") == "1"
+            and _apple_coreml(providers)):
+        providers = ["CPUExecutionProvider"]
+    requested = providers
+    providers = _cache_providers(ort, model_path, providers, kind)
+    try:
+        return _build_ort_session(ort, model_path, providers, requested, kind, config)
+    except Exception as exc:
+        if providers is requested:
+            raise
+        # A stale or partial cache must not break normal inference.
+        from ..logging_utils import warn
+        warn(f"[providers] {kind} cache failed ({type(exc).__name__}), retrying uncached")
+        return _build_ort_session(ort, model_path, requested, requested, kind, config)
+
+
+def _build_ort_session(ort, model_path, providers, requested, kind, config):
     if not _diag_enabled():
         return ort.InferenceSession(model_path, sess_options=_session_options(ort, config), providers=providers)
     key = (str(model_path), repr(list(providers)), tuple(sorted((config or {}).items())))
@@ -306,7 +357,7 @@ def build_session(model_path: str, providers: List[str], kind: str = "",
         actual = [str(p) for p in sess.get_providers()]
     except Exception:
         actual = []
-    _record_session(kind, model_path, providers, actual, nodes, config)
+    _record_session(kind, model_path, requested, actual, nodes, config)
     return sess
 
 
