@@ -56,9 +56,14 @@ _SUPPRESS_UTCNOW_RECURSION = pytest.mark.filterwarnings(
 )
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows GPU scheduling")
+@pytest.mark.parametrize("apple", [
+    True, pytest.param(False, marks=pytest.mark.skipif(sys.platform != "win32", reason="Windows scheduling")),
+])
 @_SUPPRESS_UTCNOW_RECURSION
-def test_detection_overlaps_thumbnail_and_joins_before_next_frame(tmp_path):
+def test_detection_overlaps_thumbnail_and_joins_before_next_frame(tmp_path, monkeypatch, apple):
+    from kestrel_analyzer import pipeline
+
+    monkeypatch.setattr(pipeline, "_apple_pipeline_enabled", lambda: apple)
     import threading
     from types import SimpleNamespace
 
@@ -70,9 +75,11 @@ def test_detection_overlaps_thumbnail_and_joins_before_next_frame(tmp_path):
     started = [threading.Event(), threading.Event()]
     ready = [threading.Event(), threading.Event()]
     events = []
+    threads = []
 
     def detect(img, path, **kwargs):
         i = int(Path(path).stem)
+        threads.append(threading.current_thread())
         started[i].set()
         if ready[i].wait(timeout=3):
             events.append(("detected", i))
@@ -91,6 +98,9 @@ def test_detection_overlaps_thumbnail_and_joins_before_next_frame(tmp_path):
         "on_thumbnail": preview,
         "on_image": lambda row: events.append(("saved", int(Path(row["filename"]).stem))),
     })
+    if apple:
+        assert len(set(threads)) == 1
+        assert not threads[0].is_alive()
     assert events == [(stage, i) for i in range(2) for stage in ("preview", "detected", "saved")]
 
 

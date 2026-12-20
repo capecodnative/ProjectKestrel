@@ -184,11 +184,13 @@ def _apple_coreml(providers) -> bool:
 
 
 def _cache_providers(ort, model_path, providers, kind):
-    """Opt-in cache for shipped detector/quality models, including mdv5a external weights."""
+    """Cache Apple Silicon detector and quality builds. An empty override disables caching."""
     root = os.environ.get("KESTREL_COREML_CACHE_DIR")
-    if not root or kind not in ("detector", "quality_v5") or not _apple_coreml(providers):
+    if root == "" or kind not in ("detector", "quality_v5") or not _apple_coreml(providers):
         return providers
     try:
+        if root is None:
+            root = Path.home() / "Library" / "Caches" / "org.ProjectKestrel" / "CoreML"
         model = Path(model_path)
         # ORT's default path-based cache key can survive a model replacement.
         digest = hashlib.sha256(repr((ort.__version__, platform.mac_ver()[0], providers)).encode())

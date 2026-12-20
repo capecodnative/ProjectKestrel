@@ -97,3 +97,16 @@ def test_retry_uncached_on_cache_failure(calls, monkeypatch, tmp_path):
     monkeypatch.setattr(p, "_build_ort_session", fail_cache)
     p.build_session(str(model), MAC, kind="detector")
     assert calls == [MAC]
+
+
+def test_default_cache_follows_home_and_can_be_disabled(calls, monkeypatch, tmp_path):
+    monkeypatch.setattr(p.Path, "home", lambda: tmp_path)
+    model = tmp_path / "test.onnx"
+    model.write_bytes(b"test")
+    p.build_session(str(model), MAC, kind="detector")
+    cache = p.Path(calls[-1][0][1]["ModelCacheDirectory"])
+    assert cache.is_dir()
+    assert cache.parent == tmp_path / "Library" / "Caches" / "org.ProjectKestrel" / "CoreML"
+    monkeypatch.setenv("KESTREL_COREML_CACHE_DIR", "")
+    p.build_session(str(model), MAC, kind="detector")
+    assert calls[-1] == MAC

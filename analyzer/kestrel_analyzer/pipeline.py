@@ -2,6 +2,7 @@ import concurrent.futures
 import errno
 import json
 import os
+import platform
 import queue
 import sys
 import threading
@@ -78,6 +79,41 @@ from .bird_catalog import resolve_species_regions
 from . import embedding_store
 from . import quality_model as quality_model_mod, quality_adjust
 from .ml import quality
+
+
+def _apple_pipeline_enabled():
+    return (sys.platform == "darwin" and platform.machine() == "arm64"
+            and os.environ.get("KESTREL_APPLE_PIPELINE", "1") == "1")
+
+
+def _memory_pressure():
+    """macOS warning or critical pressure. An unavailable signal keeps the configured limit."""
+    import ctypes
+
+    try:
+        level = ctypes.c_int()
+        size = ctypes.c_size_t(ctypes.sizeof(level))
+        result = ctypes.CDLL(None).sysctlbyname(
+            b"kern.memorystatus_vm_pressure_level", ctypes.byref(level), ctypes.byref(size), None, 0,
+        )
+        return result == 0 and level.value in (2, 4)
+    except (AttributeError, OSError):
+        return False
+
+
+def _ordered_crops(pool, extract, indices):
+    """Keep at most two speculative crops ahead of the serial inference stage."""
+    from collections import deque
+    from itertools import islice
+
+    source = iter(indices)
+    pending = deque(pool.submit(extract, i) for i in islice(source, 2))
+    while pending:
+        item = pending.popleft().result()
+        for i in source:
+            pending.append(pool.submit(extract, i))
+            break
+        yield item
 
 
 def _write_jpeg(path: str, bgr: np.ndarray, params) -> bool:
@@ -390,7 +426,10 @@ class AnalysisPipeline:
         peak_inflight = 0
 
         max_buffered = max_workers + 1
-        semaphore = threading.Semaphore(max_buffered)
+        adaptive = _apple_pipeline_enabled() and getattr(self, "use_gpu", False)
+        held = max_buffered - 2 if adaptive and _memory_pressure() else 0
+        pressure_frames = 0
+        semaphore = threading.Semaphore(max_buffered - held)
         futures_q: queue.Queue = queue.Queue()
         stop_event = threading.Event()
 
@@ -472,6 +511,16 @@ class AnalysisPipeline:
                     )
 
                 yield decoded
+                # Withhold at most one slot per consumed frame, leaving the current
+                # frame and one ahead. Never block the consumer to shrink the queue.
+                if adaptive and _memory_pressure():
+                    pressure_frames += 1
+                    if held < max_buffered - 2:
+                        held += 1
+                        continue
+                elif held:
+                    semaphore.release(held)
+                    held = 0
                 semaphore.release()
         finally:
             # If the consumer abandons this generator early -- an outer cancel or
@@ -499,6 +548,7 @@ class AnalysisPipeline:
                     "max_workers": int(max_workers),
                     "file_count": int(total),
                     "peak_inflight": int(peak_inflight),
+                    "pressure_frames": pressure_frames,
                     "sum_decode_ms": round(total_decode_ms, 1),
                     "sum_wait_ms": round(total_wait_ms, 1),
                     "avg_decode_ms": round(avg_decode, 1),
@@ -1033,6 +1083,8 @@ class AnalysisPipeline:
             original_showwarning=original_showwarning,
         )
 
+        apple_parallel = self.use_gpu and _apple_pipeline_enabled()
+        folder_workers = None
         try:
             _mark_stage("list_files")
             # scandir rather than listdir + isfile: identical syscall count on
@@ -1235,6 +1287,8 @@ class AnalysisPipeline:
             else:
                 frame_store_effective = frame_store if smart_search_enabled else None
             self._log_resolved_providers()
+            if apple_parallel:
+                log_event(self._log_path, {"level": "info", "event": "apple_pipeline", "workers": 2})
             if species_detection_enabled and self.species_clf is not None:
                 self.species_clf.set_regions(species_regions)
                 log_event(
@@ -1398,8 +1452,16 @@ class AnalysisPipeline:
 
                     # Only the detector owns the model sessions until its future is joined.
                     # Scene grouping, callbacks and writes remain on the analysis thread.
-                    if sys.platform == "win32" and self.use_gpu and self.sn_sam.coord.effective_use_gpu:
-                        workers = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+                    if (self.use_gpu and (apple_parallel or sys.platform == "win32")
+                            and self.sn_sam.coord.effective_use_gpu):
+                        if apple_parallel:
+                            if folder_workers is None:
+                                folder_workers = concurrent.futures.ThreadPoolExecutor(
+                                    max_workers=2, thread_name_prefix="kestrel-frame",
+                                )
+                            workers = folder_workers
+                        else:
+                            workers = concurrent.futures.ThreadPoolExecutor(max_workers=2)
                         prediction = workers.submit(detect)
                     stage_ctx["stage"] = "compute_similarity"
 
@@ -1640,8 +1702,11 @@ class AnalysisPipeline:
                         confidence order. Birds first, then wildlife (as before)."""
                         stage_ctx["stage"] = "process_subjects"
                         # Consume in confidence order while the next crops are prepared.
-                        items = (workers.map(extract_crop, indices) if workers and len(indices) > 1
-                                 else map(extract_crop, indices))
+                        if workers and len(indices) > 1:
+                            items = (_ordered_crops(workers, extract_crop, indices) if apple_parallel
+                                     else workers.map(extract_crop, indices))
+                        else:
+                            items = map(extract_crop, indices)
                         birds, wild = [], []
                         for it in items:
                             stage_ctx["stage"] = "bioclip_embed"
@@ -2194,8 +2259,10 @@ class AnalysisPipeline:
                     time.sleep(2)
                 finally:
                     # Drain before rebinding the frame captured by detect/extract_crop, even on error.
-                    if workers is not None:
+                    if workers is not None and (workers is not folder_workers or frame_failed):
                         workers.shutdown(wait=True, cancel_futures=True)
+                        if workers is folder_workers:
+                            folder_workers = None
                         prediction = None
 
                 if not frame_failed:
@@ -2417,3 +2484,5 @@ class AnalysisPipeline:
                 error_cb("fatal", e)
         finally:
             warnings.showwarning = original_showwarning
+            if folder_workers is not None:
+                folder_workers.shutdown(wait=True, cancel_futures=True)
