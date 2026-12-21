@@ -46,3 +46,26 @@ python tools/compare_apple_runs.py "$CONTROL_COPY" "$BIO_COPY" > bio-changes.jso
 ```
 
 Run each mode on fresh two-photo copies first to populate the caches. Then repeat the three modes on clean copies of each full set. Keep model paths fixed. In the final analysis log, check that the candidate is the requested graph and actually includes CoreMLExecutionProvider. A provider fallback invalidates the timing comparison. The full-run measurements are one pass per combination and include initialization. The early model-load interval excludes lazy detector and SAM setup.
+## Corrected EOS R6 Mark III baseline and SAM-HQ retest
+
+Use revision `43a3e02` and the [corrected RAW rendering](R6_MARK_III.md) for subsequent comparisons. The earlier Phase 3 tables above use the old rendering. All CR3 hashes matched the original sample manifests. The corrected app database and tracked assets were reproduced by the source controls for 29 singles (33 crops) and 25 multis (184 crops). Metadata timestamps and generated embedding filenames were normalized.
+
+The retest used the commands above without BioCLIP conversion, a fresh process and clean photo copies for every run, and the same settings and model caches throughout. Only the SAM-HQ encoder changed from the standard CPU graph to the fixed batch-one MLProgram graph with CPUAndGPU. ONNX Runtime reported Core ML support for 700 of 761 encoder nodes. The decoder and BioCLIP stayed on CPU. The new fixed encoder matched the original experiment graph byte for byte.
+
+### Output differences
+
+- One single (`_S5A0842.CR3`) changed quality by about −0.000035. Its JPEG and embeddings matched.
+- Seven multi photos had database changes affecting eight crops. The largest absolute quality change was 0.000131 or less. The largest species confidence change was on crop 4 of `_S5A1135.CR3`, from 90.99% to 91.95%.
+- Three 1024 × 1024 crop JPEGs changed, along with their BioCLIP and SigLIP crop embeddings. These were crop 4 of `_S5A1135`, crop 3 of `_S5A6673` and crop 7 of `_S5A6894`. Comparing decoded pixels gave a maximum channel difference of 7 out of 255 and a mean absolute channel difference below 0.018 for each JPEG. Five link margins changed across three scenes, including a margin on `_S5A6929` with no database changes.
+- All 217 crops retained their detection indices, ordering, boxes, species, families and ratings. Primary selections, scene membership, bird IDs, frame embeddings and export JPEGs matched. These checks measure agreement with the corrected reference. They do not establish accuracy against ground truth.
+
+### Timing
+
+The first singles pass per mode is reported separately to show startup effects. The first control created new Core ML cache entries and took 28.9 s. The first SAM run reused the existing encoder cache and took 24.0 s. These passes had different cache conditions. Comparing that first SAM run with the already warmed control (23.1 s) shows a 0.9 s slowdown. The table uses the next two singles runs per mode and both multis runs per mode, with no concurrent analysis. The control ran first on one pass and last on another. Times are pipeline wall seconds including initialization.
+
+| Set | Control runs | SAM runs | Mean control | Mean SAM | Time saved | Mean detection + SAM, control → SAM |
+|---|---|---|---:|---:|---:|---:|
+| Singles | 23.1, 23.3 | 21.9, 21.1 | 23.20 | 21.50 | 7.3% | 11.90 → 10.05 |
+| Multis | 75.5, 76.0 | 75.7, 73.6 | 75.75 | 74.65 | 1.5% | 28.75 → 27.10 |
+
+The two sets together averaged 98.95 s for the control and 96.15 s with acceleration (2.8% saved). Mean peak RSS fell from roughly 7.03 to 6.56 GiB on singles and 8.34 to 7.80 GiB on multis. All repeats within each mode reproduced the same database and tracked assets. The multi timing ranges overlap. The encoder is promising for repeated singles batches, with a small overall benefit and reproducible numerical differences. Keep the CPU encoder as the reference and leave acceleration experimental.
