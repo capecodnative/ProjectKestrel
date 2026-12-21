@@ -45,13 +45,11 @@ Two jobs:
    ``tower_graph`` picks the GPU graph when the session's providers include an
    EP in ``GPU_GRAPH_EPS`` (DirectML), else the int8 graph; ResilientOnnxSession
    falls back to the int8 graph on CPU if the GPU session cannot be built.
-   Default ``auto`` therefore runs the towers on the GPU on Windows/DirectML and
-   pins them to CPU on macOS/CoreML (the detector and SAM-HQ are unaffected and
-   always follow the GPU setting). Override with the ``KESTREL_TOWER_DEVICE``
-   environment variable or the ``tower_device`` setting: ``auto`` | ``cpu`` |
-   ``gpu``. ``gpu`` on CoreML still means the int8 graph on CoreML (split);
-   a CoreML-friendly tower (fp32-folded wdq graph + ModelCacheDirectory) is a
-   follow-up that needs real Apple hardware.
+   The stock Core ML build keeps the towers on CPU in auto mode. Direct
+   Apple Silicon builds can additionally bundle fixed SAM-HQ and mixed FP16
+   BioCLIP graphs. ResilientOnnxSession selects these for GPU runs before
+   applying stock graph routing. KESTREL_APPLE_MODELS=0 disables that override.
+   The tower_device setting or KESTREL_TOWER_DEVICE=cpu keeps BioCLIP on CPU.
 """
 
 from __future__ import annotations
@@ -183,10 +181,29 @@ def _apple_coreml(providers) -> bool:
             and any(_ep_name(p) == "CoreMLExecutionProvider" for p in providers))
 
 
+_APPLE_GRAPHS = {
+    ("sam_enc", "sam_hq_vit_tiny_encoder.onnx"): "sam-encoder.onnx",
+    ("bird_species", "bioclip2_image_int8.onnx"): "fp16.onnx",
+}
+
+
+def apple_graph(kind, cpu_path):
+    """Optional fixed graphs in the direct Apple Silicon build, for GPU runs only."""
+    name = _APPLE_GRAPHS.get((kind, cpu_path.name))
+    if not name or sys.platform != "darwin" or platform.machine() != "arm64":
+        return None
+    if os.environ.get("KESTREL_APPLE_MODELS", "1") == "0":
+        return None
+    path = cpu_path.parent.parent / "apple" / name
+    if not _usable(path) or (kind == "bird_species" and tower_device_setting() == "cpu"):
+        return None
+    return path
+
+
 def _cache_providers(ort, model_path, providers, kind):
-    """Cache Apple Silicon detector and quality builds. An empty override disables caching."""
+    """Cache Apple Silicon Core ML builds. An empty override disables caching."""
     root = os.environ.get("KESTREL_COREML_CACHE_DIR")
-    if root == "" or kind not in ("detector", "quality_v5") or not _apple_coreml(providers):
+    if root == "" or kind not in ("detector", "quality_v5", "sam_enc", "bird_species") or not _apple_coreml(providers):
         return providers
     try:
         if root is None:

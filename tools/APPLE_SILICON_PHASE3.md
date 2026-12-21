@@ -124,3 +124,38 @@ python tools/bench_apple_bioclip.py fp16 "$WORK" "$FP16_COPY"
 ```
 
 Use `tools/compare_apple_runs.py` on each candidate against the control. This is an offline benchmark harness. Generated weights, caches and the Python ONNX build dependency are outside the app.
+
+## 3E and 3F • Combined acceleration and direct Mac build
+
+The local Apple Silicon build pairs the batch-one SAM-HQ encoder with mixed FP16 BioCLIP. It uses MLProgram with CPUAndGPU for both sessions and retains the CPU SAM-HQ decoder and SigLIP embedding model. The detector, quality model, RAW processing and scheduling remain as in the corrected baseline. Placement logs verify Core ML session availability. Individual operations can still run on CPU.
+
+### Build and recovery
+
+Use the direct macOS spec with the pinned Apple Silicon environment. Generating graphs needs the development-only ONNX dependency. Set WORK to a new absolute directory outside the repository. The build consumes the fixed encoder and mixed FP16 graphs from this directory. Rebuild both from the current stock weights when changing models.
+
+```sh
+python tools/build_apple_phase3.py "$WORK" --bio
+python tools/bench_apple_bioclip.py fp16 "$WORK"
+KESTREL_APPLE_MODELS_DIR="$WORK" bash packaging/build_app_headless.sh
+```
+
+Omitting the build variable keeps the standard packaging. The two extra files add about 607 MiB. No model binaries, weights, photos or caches are committed. Local signing and verification are separate from distribution signing and notarization.
+
+In the accelerated build, enable GPU analysis and leave the tower device on auto. The CPU tower preference keeps BioCLIP on CPU. With GPU analysis off, both models use their original graphs. To reproduce the corrected reference with the detector and quality model still accelerated, quit the app and launch its executable with `KESTREL_APPLE_MODELS=0` and the default tower policy. A missing or unusable optional graph leaves the stock route in place. If initialization fails or a Core ML session cannot be established, that component switches to the original CPU graph. A run error on an optional graph triggers a single retry on the original CPU graph for that session. Cache directories are keyed by graph content, provider options, OS and ONNX Runtime.
+
+### Validation
+
+The two combined source passes ran on clean photo copies in opposite workload order. Each process used accurate wildlife analysis, balanced exposure, three prefetch workers and the original corrected R6 input hashes. The first singles pass included startup with new cache entries. Both passes reproduced identical databases and tracked assets after normalizing timestamps and embedding filenames. The packaged app was primed on two separate copies (22.4 s with an empty app cache) before measuring the full sets.
+
+| Run | 29 singles | 25 multis | Combined |
+|---|---:|---:|---:|
+| Corrected reference mean | 23.20 s | 75.75 s | 98.95 s |
+| Combined source, first | 23.8 s | 48.2 s | 72.0 s |
+| Combined source, repeat | 19.0 s | 49.9 s | 68.9 s |
+| Combined packaged app, warm | 18.1 s | 50.5 s | 68.6 s |
+
+The packaged CLI reproduced both combined source runs across all 54 images. Its warm pipeline wall time was 30.7% lower than the corrected baseline. Peak RSS was 6.83 GiB for singles and 7.93 GiB for multis. The single packaged trial and the earlier isolated BioCLIP pass (71.0 s) are too close to establish the precise incremental benefit of SAM-HQ.
+
+All 217 crops retained their boxes, order, ratings and families. All primary selections and species, scene assignments, bird IDs and export JPEGs matched the corrected reference. The two secondary species disagreements were the same detections and labels as in the isolated BioCLIP test. Nine crops had quality changes of at most 0.000131. The same three crop JPEGs differed as in the SAM-HQ-only experiment. The output differences also include confidence scores, embeddings and link margins. No ground truth was available for the changed identifications.
+
+With KESTREL_APPLE_MODELS=0 the same packaged CLI ran the singles in 24.3 s and the multis in 76.9 s. Both original corrected databases and all tracked assets matched after normalization. The focused test suite passed 308 tests with one skip, including simulated initialization failure, missing provider and inference retry cases.

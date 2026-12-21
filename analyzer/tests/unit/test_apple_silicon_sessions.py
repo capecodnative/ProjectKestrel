@@ -110,3 +110,73 @@ def test_default_cache_follows_home_and_can_be_disabled(calls, monkeypatch, tmp_
     monkeypatch.setenv("KESTREL_COREML_CACHE_DIR", "")
     p.build_session(str(model), MAC, kind="detector")
     assert calls[-1] == MAC
+
+
+@pytest.mark.parametrize("kind,stock,alternate", [
+    ("sam_enc", "sam_hq_vit_tiny_encoder.onnx", "sam-encoder.onnx"),
+    ("bird_species", "bioclip2_image_int8.onnx", "fp16.onnx"),
+])
+def test_optional_apple_models(calls, tmp_path, monkeypatch, kind, stock, alternate):
+    from kestrel_analyzer.ml.resilient_session import ResilientOnnxSession
+
+    monkeypatch.setenv("KESTREL_TOWER_DEVICE", "auto")
+    monkeypatch.setenv("KESTREL_APPLE_MODELS", "1")
+    monkeypatch.setenv("KESTREL_COREML_CACHE_DIR", str(tmp_path / "cache"))
+    path = tmp_path / "stock" / stock
+    graph = tmp_path / "apple" / alternate
+    graph.parent.mkdir()
+    graph.write_bytes(b"LFS pointer")
+    assert p.apple_graph(kind, path) is None
+    graph.write_bytes(bytes(100001))
+    assert p.apple_graph(kind, path) == graph
+    assert p.apple_graph("sam_dec", path) is None
+    assert p.apple_graph(kind, path.with_name("custom.onnx")) is None
+    coord = SimpleNamespace(effective_use_gpu=False, providers_for=lambda k: [CPU],
+                            vendor_for=lambda *args: None, _register_session=lambda s: None)
+    session = ResilientOnnxSession(kind, path, coord)
+    assert session.get_providers() == [CPU]
+    coord.effective_use_gpu = True
+    session._rebuild()
+    assert session.model_path_used == str(graph.resolve())
+    assert session.get_providers() == MAC
+    assert calls[-1][0][1]["MLComputeUnits"] == "CPUAndGPU"
+    assert "ModelCacheDirectory" in calls[-1][0][1]
+    session.fall_back_to_cpu()
+    assert session.get_providers() == [CPU]
+    assert session.model_path_used == str(path.resolve())
+    monkeypatch.setenv("KESTREL_TOWER_DEVICE", "cpu")
+    if kind == "bird_species":
+        assert p.apple_graph(kind, path) is None
+    monkeypatch.setenv("KESTREL_APPLE_MODELS", "0")
+    assert p.apple_graph(kind, path) is None
+
+
+@pytest.mark.parametrize("failure", ["load", "missing_provider", "run"])
+def test_apple_model_failure_retries_stock_once(calls, tmp_path, monkeypatch, failure):
+    from kestrel_analyzer.ml.resilient_session import ResilientOnnxSession
+
+    monkeypatch.setenv("KESTREL_APPLE_MODELS", "1")
+    graph = tmp_path / "apple" / "sam-encoder.onnx"
+    graph.parent.mkdir()
+    graph.write_bytes(bytes(100001))
+    stock = tmp_path / "speciesnet" / "sam_hq_vit_tiny_encoder.onnx"
+    coord = SimpleNamespace(effective_use_gpu=True, providers_for=lambda k: [CPU],
+                            vendor_for=lambda *args: None, _register_session=lambda s: None)
+
+    def fail(*args):
+        raise RuntimeError("Core ML failed")
+
+    def build(path, providers, kind):
+        calls.append(path)
+        if path == str(stock.resolve()):
+            assert providers == [CPU]
+            return SimpleNamespace(run=lambda *args: "original")
+        if failure == "load":
+            fail()
+        return SimpleNamespace(get_providers=lambda: [CPU] if failure == "missing_provider" else MAC, run=fail)
+
+    monkeypatch.setattr(p, "build_session", build)
+    session = ResilientOnnxSession("sam_enc", stock, coord)
+    assert session.run(None, {}) == "original"
+    assert session.run(None, {}) == "original"
+    assert calls == [str(graph.resolve()), str(stock.resolve())]
