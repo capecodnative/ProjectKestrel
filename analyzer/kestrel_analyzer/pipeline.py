@@ -75,6 +75,7 @@ from .ml.bioclip_species import BioClipSpeciesClassifier, MODEL_ID as SPECIES_MO
 from .ml.animal_gate import AnimalGate, GATE_METHOD
 from .ml import siglip
 from .ml import providers as provider_diag
+from .ml.providers import apple_memory_pressure as _memory_pressure
 from .bird_catalog import resolve_species_regions
 from . import embedding_store
 from . import quality_model as quality_model_mod, quality_adjust
@@ -84,21 +85,6 @@ from .ml import quality
 def _apple_pipeline_enabled():
     return (sys.platform == "darwin" and platform.machine() == "arm64"
             and os.environ.get("KESTREL_APPLE_PIPELINE", "1") == "1")
-
-
-def _memory_pressure():
-    """macOS warning or critical pressure. An unavailable signal keeps the configured limit."""
-    import ctypes
-
-    try:
-        level = ctypes.c_int()
-        size = ctypes.c_size_t(ctypes.sizeof(level))
-        result = ctypes.CDLL(None).sysctlbyname(
-            b"kern.memorystatus_vm_pressure_level", ctypes.byref(level), ctypes.byref(size), None, 0,
-        )
-        return result == 0 and level.value in (2, 4)
-    except (AttributeError, OSError):
-        return False
 
 
 def _ordered_crops(pool, extract, indices):

@@ -180,3 +180,66 @@ def test_apple_model_failure_retries_stock_once(calls, tmp_path, monkeypatch, fa
     assert session.run(None, {}) == "original"
     assert session.run(None, {}) == "original"
     assert calls == [str(graph.resolve()), str(stock.resolve())]
+
+
+@pytest.mark.parametrize("kind,stock,graph", [
+    ("quality_v5", "model.onnx", "quality.onnx"),
+    ("siglip_image", "siglip2_b16_image_int8.onnx", "siglip.onnx"),
+])
+def test_phase4_model_routing(calls, tmp_path, monkeypatch, kind, stock, graph):
+    from kestrel_analyzer.ml.resilient_session import ResilientOnnxSession
+
+    monkeypatch.setenv("KESTREL_APPLE_MODELS", "1")
+    monkeypatch.setenv("KESTREL_APPLE_PHASE4", "1")
+    monkeypatch.setenv("KESTREL_TOWER_DEVICE", "auto")
+    monkeypatch.setenv("KESTREL_COREML_CACHE_DIR", str(tmp_path / "cache"))
+    path = tmp_path / "stock" / stock
+    alt = tmp_path / "apple" / graph
+    alt.parent.mkdir()
+    assert p.apple_graph(kind, path) is None
+    alt.write_bytes(bytes(100001))
+    coord = SimpleNamespace(effective_use_gpu=True, providers_for=lambda k: [CPU],
+                            vendor_for=lambda *args: None, _register_session=lambda s: None)
+    session = ResilientOnnxSession(kind, path, coord)
+    assert session.model_path_used == str(alt.resolve())
+    assert session.get_providers() == MAC
+    assert "ModelCacheDirectory" in calls[-1][0][1]
+    coord.effective_use_gpu = False
+    session._rebuild()
+    assert session.get_providers() == [CPU]
+    assert session.model_path_used == str(path.resolve())
+    monkeypatch.setenv("KESTREL_APPLE_PHASE4", "0")
+    assert p.apple_graph(kind, path) is None
+    (alt.parent / "sam-encoder.onnx").write_bytes(bytes(100001))
+    assert p.apple_graph("sam_enc", path.with_name("sam_hq_vit_tiny_encoder.onnx"))
+    monkeypatch.setenv("KESTREL_APPLE_PHASE4", "1")
+    monkeypatch.setenv("KESTREL_TOWER_DEVICE", "cpu")
+    monkeypatch.setenv("KESTREL_COREML_CPU_QUALITY", "1")
+    assert p.apple_graph(kind, path) is None
+
+
+def test_phase4_decoder_is_opt_in(calls, monkeypatch, tmp_path):
+    from kestrel_analyzer.ml.resilient_session import ResilientOnnxSession
+    import onnxruntime as ort
+
+    monkeypatch.setenv("KESTREL_APPLE_MODELS", "1")
+    monkeypatch.setenv("KESTREL_APPLE_PHASE4", "1")
+    path = tmp_path / "speciesnet" / "sam_hq_vit_tiny_decoder.onnx"
+    marker = tmp_path / "apple" / "parallel-sam.enabled"
+    coord = SimpleNamespace(effective_use_gpu=True, providers_for=lambda k: [CPU],
+                            vendor_for=lambda *args: None, _register_session=lambda s: None)
+    session = ResilientOnnxSession("sam_dec", path, coord)
+    assert not session.parallel_prompts
+    marker.parent.mkdir()
+    marker.touch()
+    session._rebuild()
+    assert session.parallel_prompts
+    assert session.get_providers() == [CPU]
+    cfg = p.placement_summary()[-1]["config"]
+    assert p._session_options(ort, cfg).intra_op_num_threads == 3
+    monkeypatch.setenv("KESTREL_APPLE_PHASE4", "0")
+    session._rebuild()
+    assert not session.parallel_prompts
+    monkeypatch.setenv("KESTREL_APPLE_PHASE4", "1")
+    session.fall_back_to_cpu()
+    assert not session.parallel_prompts

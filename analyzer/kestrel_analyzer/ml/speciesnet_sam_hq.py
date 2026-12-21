@@ -12,6 +12,7 @@ boxes and segments them. ``SpeciesNetSAMHQWrapper`` is kept as an alias of
 from __future__ import annotations
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -33,6 +34,7 @@ from .provider_coordinator import (
     ResilienceConfig,
 )
 from .resilient_session import ResilientOnnxSession
+from .providers import apple_memory_pressure
 
 _DEFAULT_MAX_BIRD_CROPS = 5
 _MIN_MAX_BIRD_CROPS = 1
@@ -932,6 +934,19 @@ class OnnxSamPredictor:
             return []
         if len(boxes_xyxy) == 1:
             return [self.decode_box(image_embeddings, interm_embeddings, boxes_xyxy[0], resized_hw, original_hw)]
+        decoder = getattr(self, "_dec_session", None)
+        if (getattr(decoder, "parallel_prompts", False)
+                and decoder.get_providers() == ["CPUExecutionProvider"] and not apple_memory_pressure()):
+            # Limit simultaneous full-resolution float masks on large frames.
+            pixels = original_hw[0] * original_hw[1]
+            workers = min(4, len(boxes_xyxy), (128 * 1024 * 1024) // max(1, pixels))
+            if workers > 1:
+                def decode(box):
+                    return self.decode_box(image_embeddings, interm_embeddings, box, resized_hw, original_hw)
+
+                # Preserve box order and drain in-flight calls before any session recovery.
+                with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="sam") as pool:
+                    return list(pool.map(decode, boxes_xyxy))
         if not self._supports_prompt_batching or self._batch_decode_runtime_failed:
             if not self._batch_unsupported_logged:
                 debug(

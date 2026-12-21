@@ -27,7 +27,15 @@ datas = [('models', 'models'), ('kestrel_telemetry.py', '.'), ('build_attestatio
 # Optional direct Mac build. Keep the stock graphs for CPU selection and recovery.
 _apple_models = os.environ.get('KESTREL_APPLE_MODELS_DIR')
 if _apple_models:
-    for _graph in ('sam-encoder.onnx', 'fp16.onnx'):
+    _graphs = ['sam-encoder.onnx', 'fp16.onnx']
+    # Phase 4 models and decoder marker are opt-in additions to a Phase 3 build.
+    for _extra in ('quality.onnx', 'siglip.onnx'):
+        if os.path.isfile(os.path.join(_apple_models, _extra)):
+            _graphs.append(_extra)
+    _parallel = os.path.join(_apple_models, 'parallel-sam.enabled')
+    if os.path.isfile(_parallel):
+        datas.append((_parallel, 'models/apple'))
+    for _graph in _graphs:
         _source = os.path.join(_apple_models, _graph)
         if os.path.getsize(_source) < 100_000:
             raise ValueError(f'Invalid Apple graph: {_source}')

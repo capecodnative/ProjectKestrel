@@ -49,7 +49,9 @@ Two jobs:
    Apple Silicon builds can additionally bundle fixed SAM-HQ and mixed FP16
    BioCLIP graphs. ResilientOnnxSession selects these for GPU runs before
    applying stock graph routing. KESTREL_APPLE_MODELS=0 disables that override.
-   The tower_device setting or KESTREL_TOWER_DEVICE=cpu keeps BioCLIP on CPU.
+   Optional Phase 4 builds can add mixed FP16 quality and SigLIP and parallel
+   CPU SAM decoding. KESTREL_APPLE_PHASE4=0 restores Phase 3 routing.
+   The tower_device setting or KESTREL_TOWER_DEVICE=cpu keeps both towers on CPU.
 """
 
 from __future__ import annotations
@@ -65,8 +67,8 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 TOWER_KINDS = frozenset({"bird_species", "siglip_image"})
-# Towers pinned to the CPU int8 graph on every machine. SigLIP's crop embedding IS the
-# default quality score: its GPU (wdq16) graph is closer to fp32, but it moves ~12% of
+# Stock graph routing. Optional Apple graphs are selected separately by apple_graph.
+# SigLIP crop embeddings influence quality. The wdq16 graph moves ~12% of
 # crops by one star against the CPU int8 graph (per-crop quantisation noise, not a shift
 # a calibration refit could remove). Pinning it keeps stars identical across machines
 # and between analysis and upgrade; SigLIP is ~44 ms/crop on CPU, small next to the
@@ -172,7 +174,10 @@ def _is_ort_log_line(line: str) -> bool:
 def _session_options(ort, config: Optional[Dict[str, str]]):
     so = ort.SessionOptions()
     for k, v in (config or {}).items():
-        so.add_session_config_entry(str(k), str(v))
+        if k == "kestrel.sam_threads":
+            so.intra_op_num_threads = int(v)
+        else:
+            so.add_session_config_entry(str(k), str(v))
     return so
 
 
@@ -181,7 +186,35 @@ def _apple_coreml(providers) -> bool:
             and any(_ep_name(p) == "CoreMLExecutionProvider" for p in providers))
 
 
+def apple_memory_pressure():
+    """macOS warning or critical pressure. An unavailable signal keeps the configured limit."""
+    import ctypes
+
+    try:
+        level = ctypes.c_int()
+        size = ctypes.c_size_t(ctypes.sizeof(level))
+        result = ctypes.CDLL(None).sysctlbyname(
+            b"kern.memorystatus_vm_pressure_level", ctypes.byref(level), ctypes.byref(size), None, 0,
+        )
+        return result == 0 and level.value in (2, 4)
+    except (AttributeError, OSError):
+        return False
+
+
+def apple_phase4_enabled():
+    return (sys.platform == "darwin" and platform.machine() == "arm64"
+            and os.environ.get("KESTREL_APPLE_MODELS", "1") != "0"
+            and os.environ.get("KESTREL_APPLE_PHASE4", "1") != "0")
+
+
+def parallel_sam_enabled(cpu_path):
+    return (apple_phase4_enabled() and cpu_path.name == "sam_hq_vit_tiny_decoder.onnx"
+            and (cpu_path.parent.parent / "apple" / "parallel-sam.enabled").is_file())
+
+
 _APPLE_GRAPHS = {
+    ("quality_v5", "model.onnx"): "quality.onnx",
+    ("siglip_image", "siglip2_b16_image_int8.onnx"): "siglip.onnx",
     ("sam_enc", "sam_hq_vit_tiny_encoder.onnx"): "sam-encoder.onnx",
     ("bird_species", "bioclip2_image_int8.onnx"): "fp16.onnx",
 }
@@ -194,8 +227,12 @@ def apple_graph(kind, cpu_path):
         return None
     if os.environ.get("KESTREL_APPLE_MODELS", "1") == "0":
         return None
+    if kind in ("quality_v5", "siglip_image") and not apple_phase4_enabled():
+        return None
+    if kind == "quality_v5" and os.environ.get("KESTREL_COREML_CPU_QUALITY") == "1":
+        return None
     path = cpu_path.parent.parent / "apple" / name
-    if not _usable(path) or (kind == "bird_species" and tower_device_setting() == "cpu"):
+    if not _usable(path) or (kind in TOWER_KINDS and tower_device_setting() == "cpu"):
         return None
     return path
 
@@ -203,7 +240,8 @@ def apple_graph(kind, cpu_path):
 def _cache_providers(ort, model_path, providers, kind):
     """Cache Apple Silicon Core ML builds. An empty override disables caching."""
     root = os.environ.get("KESTREL_COREML_CACHE_DIR")
-    if root == "" or kind not in ("detector", "quality_v5", "sam_enc", "bird_species") or not _apple_coreml(providers):
+    cached = ("detector", "quality_v5", "sam_enc", "bird_species", "siglip_image")
+    if root == "" or kind not in cached or not _apple_coreml(providers):
         return providers
     try:
         if root is None:

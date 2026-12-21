@@ -18,6 +18,8 @@ sys.path.insert(0, str(ROOT))
 GRAPHS = {"quality": ("quality_v5", "quality.onnx"),
           "siglip": ("siglip_image", "siglip.onnx"),
           "detector": ("detector", "detector.onnx")}
+COMBINATIONS = {"ab": ("parallel", "quality"), "ac": ("parallel", "siglip"),
+                "bc": ("quality", "siglip"), "abc": ("parallel", "quality", "siglip")}
 CORE = "CoreMLExecutionProvider"
 CPU = "CPUExecutionProvider"
 
@@ -65,7 +67,7 @@ def parallel_decoder(stack, sam):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["control", "parallel", *GRAPHS])
+    parser.add_argument("mode", choices=["control", "parallel", *GRAPHS, *COMBINATIONS])
     parser.add_argument("work", type=Path, help="External directory of Phase 3 and 4 graphs")
     parser.add_argument("folder", type=Path, help="Fresh copy of photos")
     args = parser.parse_args()
@@ -80,10 +82,11 @@ def main():
     from kestrel_analyzer.ml.resilient_session import ResilientOnnxSession
 
     paths = {"bird_species": work / "fp16.onnx", "sam_enc": work / "sam-encoder.onnx"}
-    target = None
-    if args.mode in GRAPHS:
-        target, filename = GRAPHS[args.mode]
-        paths[target] = work / filename
+    modes = COMBINATIONS.get(args.mode, (args.mode,))
+    for mode in modes:
+        if mode in GRAPHS:
+            target, filename = GRAPHS[mode]
+            paths[target] = work / filename
     for path in paths.values():
         if not providers._usable(path):
             parser.error(f"Missing graph: {path}")
@@ -103,7 +106,7 @@ def main():
                 raise RuntimeError(f"{kind} failed Core ML initialization")
             seen.add(kind)
             return session
-        if args.mode == "parallel" and kind == "sam_dec":
+        if "parallel" in modes and kind == "sam_dec":
             if requested != [CPU]:
                 raise RuntimeError("Expected a CPU decoder")
             options = providers._session_options
@@ -134,7 +137,7 @@ def main():
         stack.enter_context(patch.object(providers, "build_session", selected))
         stack.enter_context(patch.object(ResilientOnnxSession, "run", timed_run))
         stack.enter_context(patch.object(sys, "argv", cmd))
-        if args.mode == "parallel":
+        if "parallel" in modes:
             parallel_decoder(stack, sam)
         profile(stack, sam, times, masks)
         cli.main()

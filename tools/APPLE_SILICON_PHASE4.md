@@ -64,3 +64,45 @@ python tools/compare_apple_runs.py "$REFERENCE" "$SCRATCH" > "$REPORT"
 ```
 
 The benchmark creates a JSON profile next to the scratch folder. Compare the masks list against the instrumented control. Check the final placement record for the intended models and the analysis log for errors. The benchmarks do not change the packaged application or default providers.
+
+## Phase 4ABC • Combined R6 trials
+
+All four combinations used fresh copies of the Phase 3 reference inputs. The detector remained unchanged. A uses four ordered single-prompt CPU decoder calls with three intra-op threads. B uses mixed FP16 quality. C uses the mixed FP16 SigLIP image tower. Both B and C use Core ML MLProgram with CPUAndGPU. Use the existing benchmark commands with MODE set to ab, ac, bc or abc and WORK containing the Phase 3 graphs plus quality.onnx and siglip.onnx.
+
+| Configuration | 29 singles | 25 multis | Total | Peak RSS multis | Maximum absolute quality change | Changed stars |
+|---|---:|---:|---:|---:|---:|---:|
+| Phase 3 packaged baseline | 18.1 s | 50.5 s | 68.6 s | 7.93 GiB | 0 | 0 |
+| A+B | 17.5 s | 33.4 s | 50.9 s | 8.54 GiB | 0.003678 | 0 |
+| A+C | 17.9 s | 37.4 s | 55.3 s | 8.84 GiB | 0.002834 | 1 |
+| B+C | 17.4 s | 39.9 s | 57.3 s | 7.59 GiB | 0.003139 | 1 |
+| A+B+C | 17.3 s | 29.7 s | 47.0 s | 8.64 GiB | 0.003139 | 1 |
+
+All four passed the 0.01 absolute quality tolerance and preserved all 321 instrumented mask hashes in sequence, 217 crop boxes, primary choices, species and families, exposure, rendered JPEGs, scene membership and bird IDs. Each C trial changed frame and crop embeddings, link margins and some head visibility and occlusion estimates. One primary Bald Eagle in `_S5A0271.CR3` crossed 0.60 from three to four stars. Its score went from 0.598231 to 0.600680 with A+C and to 0.600235 with B+C or A+B+C. All 217 quality scores changed with A+B+C. No ground truth was available to measure accuracy.
+
+The first screen used the original individual experiment wrappers together, after warming on two images. The reverse-order repeat uses the combined benchmark tool. The wall times include model startup in a fresh process and mask hashing for source runs. Avoid generalizing small differences from one pass.
+
+### Direct build
+
+Start with a new external WORK directory. Generate the Phase 3 encoder and BioCLIP graphs with the Phase 3 commands. Run the following in the direct Mac build environment.
+
+```sh
+python tools/build_apple_phase4.py "$WORK" quality
+python tools/build_apple_phase4.py "$WORK" siglip
+touch "$WORK/parallel-sam.enabled"
+KESTREL_APPLE_MODELS_DIR="$WORK" bash packaging/build_app_headless.sh
+```
+
+The optional files determine which components ship. Builds without these additions retain Phase 3 behavior. The new paths require an Apple Silicon GPU run. The decoder stays on CPU and uses an ordered pool for multiple boxes. It limits workers by the original image size to roughly 128 million simultaneous float output pixels, caps workers at four and runs serially under macOS memory pressure. Worker calls finish before any error propagates for recovery.
+
+Use the default tower policy. Setting KESTREL_APPLE_PHASE4=0 before starting the executable restores Phase 3 routing. KESTREL_APPLE_MODELS=0 turns off both Phase 3 and Phase 4 optional models. The CPU tower preference also keeps SigLIP on CPU. Preserve the reference folders and test on clean photo copies.
+
+### Phase 4ABC reference for subsequent trials
+
+The reverse-order A+B+C repeat finished in 17.2 s for singles and 28.4 s for multis. The packaged CLI, after an empty-cache two-image warm-up of 22.7 s, finished in **16.5 s and 29.0 s** (45.5 s combined, 33.7% less time than the saved 68.6 s Phase 3 app). Peak RSS was 7.20 and 8.50 GiB. The packaged tests ran with network access denied. The separate source and app passes reproduced the same databases and tracked assets with the usual normalization. Only source passes captured intermediate mask hashes. The app changed 102 link margins against Phase 3 and preserved all assignments. The performance comparison uses one warm packaged run per workload and version.
+
+| Reference database | SHA-256 |
+|---|---|
+| Singles | `a4c624716cac6d5bb3a35bbac9eb21db7bd041efb6211a0c50f0e81bff8a4fba` |
+| Multis | `cc24f8fe65890c13f385b3aafa44815a328226d71acfff41276ce7835b4990f3` |
+
+The packaged Phase 3 rollback reproduced the original reference databases and all tracked assets (19.7 s singles, 50.3 s multis). Focused tests passed 795 cases with one skip. The new app was ad hoc signed and locally verified. No distribution signing or notarization was performed.

@@ -83,6 +83,7 @@ class ResilientOnnxSession:
         from .providers import build_session  # lazy: ORT-free test environments import this module
 
         self._apple_active = False
+        self.parallel_prompts = False
         was_vendor = self._vendor_active
         self._vendor_active = False
         if not self._force_cpu and self._build_vendor():
@@ -101,7 +102,14 @@ class ResilientOnnxSession:
                 self._coord.note_cpu_component(self._kind, "the GPU device was lost earlier in this run")
         if (not self._force_cpu and getattr(self._coord, "effective_use_gpu", False)
                 and not getattr(self._coord, "dml_lost", False)):
-            from .providers import apple_graph
+            from .providers import apple_graph, parallel_sam_enabled
+            if (self._kind == "sam_dec" and providers == ["CPUExecutionProvider"]
+                    and parallel_sam_enabled(self._path)):
+                self._session = build_session(str(self._path), providers, kind=self._kind,
+                                              config={"kestrel.sam_threads": "3"})
+                self.model_path_used = str(self._path)
+                self.parallel_prompts = True
+                return
             graph = apple_graph(self._kind, self._path)
             if graph is not None:
                 opts = {"ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndGPU"}
