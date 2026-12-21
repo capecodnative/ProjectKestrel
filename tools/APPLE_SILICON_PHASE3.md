@@ -69,3 +69,58 @@ The first singles pass per mode is reported separately to show startup effects. 
 | Multis | 75.5, 76.0 | 75.7, 73.6 | 75.75 | 74.65 | 1.5% | 28.75 → 27.10 |
 
 The two sets together averaged 98.95 s for the control and 96.15 s with acceleration (2.8% saved). Mean peak RSS fell from roughly 7.03 to 6.56 GiB on singles and 8.34 to 7.80 GiB on multis. All repeats within each mode reproduced the same database and tracked assets. The multi timing ranges overlap. The encoder is promising for repeated singles batches, with a small overall benefit and reproducible numerical differences. Keep the CPU encoder as the reference and leave acceleration experimental.
+
+## BioCLIP startup, precision and thread screening on corrected R6 files
+
+### 3A • Model startup
+
+The original static FP32 Core ML cache contained a 4.2 GiB text MIL program. Large transposed linear weights were inline numeric literals. Pretransposing the 96 Gemm weight matrices offline and setting ONNX transB to 1 preserves the multiplication and lets the compiler store weights in binary files. The resulting MIL text was about 2 MiB. Total cache usage fell from 5.4 GiB to 2.3 GiB for FP32 or 1.1 GiB for mixed FP16. These are local benchmark caches.
+
+### 3B and 3C • Independent screen
+
+The screen used twelve BioCLIP inputs captured from corrected R6 analysis, one untimed warm-up per process and twelve timed calls. The CPU sweep tested automatic thread selection and 4, 6, 7, 8, 9, 10, 12, 14 and 16 intra-op threads on the shipped INT8 graph. All CPU trials returned identical embeddings. Eight threads had a median of 90.05 ms across three run medians, ranging from 87.64 to 98.84 ms. Seven threads was close at 92.90 and 89.17 ms. Automatic selection had a median of 98.08 ms. The overlap warrants full-pipeline testing.
+
+| Core ML graph | Fresh session¹ | Cached session | Cached first call | Median call | Minimum embedding cosine vs INT8 |
+|---|---:|---:|---:|---:|---:|
+| Transposed FP32 | 2.387 s | 0.349 s | 81 ms | 18.45 ms | 0.999491 |
+| Transposed mixed FP16 | 1.651 s | 0.218 s | 68 ms | 6.31 ms | 0.999488 |
+
+¹ First creation in an empty model-specific ORT cache. Other system caches may already be warm. Times exclude offline graph generation. The FP16 graph retains FP32 input, output and selected operations. CPUAndGPU and ALL returned similar latencies, so CPUAndGPU was retained. Graph precision describes ONNX tensors. Core ML chooses how to execute supported operations.
+
+### Full corrected R6 runs
+
+Each candidate ran once in a fresh process per set with warm model caches. Only BioCLIP changed. The control is the two-run mean above. The pipeline wall time includes model startup. The tests used the same three prefetch workers, accurate wildlife mode and balanced exposure. Outputs were compared against the verified app reference by source hash, filename, detection index and box.
+
+| Mode | 29 singles | 25 multis | Total | Multi BioCLIP stage | Multi peak RSS |
+|---|---:|---:|---:|---:|---:|
+| Automatic CPU INT8 | 23.20 s | 75.75 s | 98.95 s | 28.95 s | 8.34 GiB |
+| Eight CPU threads | 24.5 s | 74.5 s | 99.0 s | 26.3 s | 8.38 GiB |
+| Core ML FP32 | 22.2 s | 55.5 s | 77.7 s | 6.6 s | 9.33 GiB |
+| Core ML mixed FP16 | 20.0 s | 51.0 s | 71.0 s | 3.3 s | 8.60 GiB |
+
+Eight CPU threads reproduced both databases and tracked assets exactly after standard normalization. There was no overall time saving. Both Core ML variants preserved all 217 crop boxes, ordering, families, quality scores, ratings, primary selections, primary species, scene assignments, bird IDs and all crop and export JPEGs. Both changed confidence scores, BioCLIP embeddings, link margins and the same two secondary one-star labels.
+
+| File and detection | INT8 | Core ML FP32 | Core ML mixed FP16 |
+|---|---|---|---|
+| _S5A6511.CR3, 6 | Red-throated Loon 28.45% | Double-crested Cormorant 29.05% | Double-crested Cormorant 28.87% |
+| _S5A6518.CR3, 9 | Great Cormorant 50.82% | Double-crested Cormorant 44.28% | Double-crested Cormorant 44.15% |
+
+On the first crop the family prediction remained Loon sp. even when the species prediction changed. These are disagreements with the reference, with no ground truth to determine accuracy. Both GPU graphs use dequantized weights and remove dynamic activation quantization. The common changes cannot be attributed solely to the FP16 conversion.
+
+Mixed FP16 saved 28.2% overall in this trial. It is the strongest candidate for repeat testing with SAM-HQ. Retain automatic INT8 as the reference. Neither model placement nor shipped weights changed.
+
+### Reproduction
+
+Use an empty external work directory with the Phase 3 environment described above. Keep each graph at its original path for cache reuse. With a changed model use a new work directory. Run each candidate on a small fresh copy to populate its cache, then repeat the last four commands for each set using separate clean photo copies. Verify the selected model and actual providers in the final placement event.
+
+```sh
+python tools/build_apple_phase3.py "$WORK" --bio
+python tools/bench_apple_bioclip.py trans "$WORK"
+python tools/bench_apple_bioclip.py fp16 "$WORK"
+python tools/bench_apple_bioclip.py control "$WORK" "$CONTROL_COPY"
+python tools/bench_apple_bioclip.py cpu8 "$WORK" "$CPU_COPY"
+python tools/bench_apple_bioclip.py trans "$WORK" "$FP32_COPY"
+python tools/bench_apple_bioclip.py fp16 "$WORK" "$FP16_COPY"
+```
+
+Use `tools/compare_apple_runs.py` on each candidate against the control. This is an offline benchmark harness. Generated weights, caches and the Python ONNX build dependency are outside the app.
