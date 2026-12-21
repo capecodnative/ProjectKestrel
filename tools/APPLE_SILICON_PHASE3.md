@@ -159,3 +159,37 @@ The packaged CLI reproduced both combined source runs across all 54 images. Its 
 All 217 crops retained their boxes, order, ratings and families. All primary selections and species, scene assignments, bird IDs and export JPEGs matched the corrected reference. The two secondary species disagreements were the same detections and labels as in the isolated BioCLIP test. Nine crops had quality changes of at most 0.000131. The same three crop JPEGs differed as in the SAM-HQ-only experiment. The output differences also include confidence scores, embeddings and link margins. No ground truth was available for the changed identifications.
 
 With KESTREL_APPLE_MODELS=0 the same packaged CLI ran the singles in 24.3 s and the multis in 76.9 s. Both original corrected databases and all tracked assets matched after normalization. The focused test suite passed 308 tests with one skip, including simulated initialization failure, missing provider and inference retry cases.
+
+## Phase 3 baseline for future Apple Silicon comparisons
+
+The reference is the warm direct Mac app at revision `f612b89` on the M5 Max with the corrected R6 Mark III renderer and both optional graphs enabled. The frozen local copies matched both combined source runs and the packaged run. Keep the earlier corrected reference for checking cumulative drift. The two known secondary label differences and the numerical differences above are part of Phase 3.
+
+| Full RAW workload | Photos | Crops | Wall | Seconds per photo | Peak RSS |
+|---|---:|---:|---:|---:|---:|
+| Singles | 29 | 33 | 18.1 s | 0.624 | 6.83 GiB |
+| Multis | 25 | 184 | 50.5 s | 2.020 | 7.93 GiB |
+| Both | 54 | 217 | 68.6 s | 1.270 | |
+
+The timings come from one warm packaged pass per set in separate processes. The combined source passes took 72.0 and 68.9 s. Repeat the control alongside candidates for small differences. Keep cold model preparation separate.
+
+| Database | SHA-256 |
+|---|---|
+| Singles | `8a51a8627e77ca612d38adf15e4665e7416c87dfa6d50c126925c73a023eb008` |
+| Multis | `aba2c9b33b06f21c88c0e800f7e50880ecc4a1e703978749d71e2d7b9ab3ab5a` |
+
+For each group use fresh copies of the original CR3s. Keep the reference folders out of the app's analysis queue. Use isolated settings, GPU enabled, default tower policy and warm caches. Run the commands below once per group with its corresponding reference and scratch folder.
+
+```sh
+"$APP/Contents/MacOS/ProjectKestrel" --cli "$SCRATCH" --gpu --wildlife-model-mode accurate --parallel-prefetch 3 --exposure-quality balanced
+python tools/compare_apple_runs.py "$REFERENCE" "$SCRATCH" > "$REPORT"
+```
+
+Review every field and asset difference, matching crops by filename, detection index and box if order changes. Track primary selections, species, quality, ratings, exposure, scene membership and links. For segmentation changes capture intermediate masks separately since the database comparison does not measure raw masks.
+
+### Remaining scope
+
+Phase 4 evaluates native Core ML against ONNX Runtime, persistent compilation, Metal Performance Shaders for resizing, normalization and exposure, batching across subjects or frames, and fewer intermediate buffers and copies. Keep the ONNX path available. The original 0.40 s per image stretch goal needs workload-specific reporting.
+
+Phase 5 covers measured per-model provider choices, memory-aware concurrency, sustained thermal tests, recovery after GPU errors and output verification against both the Phase 3 and CPU references.
+
+Start by splitting the combined 38.3 s detector and SAM-HQ stage into detector preprocessing and inference, encoding, prompt decoding and mask processing. Verify whether multi-prompt batching actually executes. Next investigate quality scoring (10.0 s) and SigLIP crop and frame inference (8.8 s). Total time waiting on RAW prefetch was about 2.56 s with no pressure frames. Wait times overlap other accounting and should not be added to wall time.
